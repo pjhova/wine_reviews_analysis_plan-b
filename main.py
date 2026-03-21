@@ -10,18 +10,16 @@ warnings.filterwarnings("ignore")
 import streamlit as st
 import pandas as pd
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import seaborn as sns
-import re
+import re, json, os
 from collections import Counter
 from scipy import stats
+import joblib
+
+import plotly.express as px
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 
 from sklearn.cluster import KMeans
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
-from sklearn.linear_model import LogisticRegression
-from sklearn.svm import SVC
 from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 from sklearn.metrics import (
@@ -30,7 +28,32 @@ from sklearn.metrics import (
     precision_score, recall_score, f1_score, accuracy_score,
     silhouette_score,
 )
-from imblearn.over_sampling import SMOTE
+
+# ── Helper: hex a rgba (Plotly no acepta hex de 8 dígitos) ───────────────────
+def _rgba(hex_color, alpha=0.4):
+    h = hex_color.lstrip('#')
+    r, g, b = int(h[0:2],16), int(h[2:4],16), int(h[4:6],16)
+    return f"rgba({r},{g},{b},{alpha})"
+
+# ── Tema Plotly consistente con el estilo original ───────────────────────────
+BEIGE_C = "#fdf8f5"
+
+def _theme(fig, height=380, showlegend=False, rmargin=80):
+    fig.update_layout(
+        height=height, showlegend=showlegend,
+        paper_bgcolor=BEIGE_C, plot_bgcolor=BEIGE_C,
+        font=dict(family="Inter, sans-serif", color="#2c0a0a", size=12),
+        margin=dict(l=16, r=rmargin, t=44, b=16),
+        legend=dict(bgcolor="rgba(0,0,0,0)", borderwidth=0, font_size=11),
+    )
+    fig.update_xaxes(gridcolor="#ead5cc", linecolor="#d0b8b0", zerolinecolor="#d0b8b0", tickfont_size=11)
+    fig.update_yaxes(gridcolor="#ead5cc", linecolor="#d0b8b0", zerolinecolor="#d0b8b0", tickfont_size=11)
+    return fig
+
+def _theme_ng(fig, height=380, showlegend=False):
+    _theme(fig, height, showlegend)
+    fig.update_xaxes(showgrid=False); fig.update_yaxes(showgrid=False)
+    return fig
 
 # ─────────────────────────────────────────────────────────────────────────────
 # PAGE CONFIG
@@ -135,17 +158,7 @@ def kpi(label, val, delta=None):
 def sec(title): st.markdown(f'<div class="sec-title">{title}</div>', unsafe_allow_html=True)
 def hr():        st.markdown('<hr class="wine">', unsafe_allow_html=True)
 
-def fig_style(fig, axes=None):
-    fig.patch.set_facecolor(BEIGE)
-    axs = axes if axes is not None else fig.get_axes()
-    if not hasattr(axs, "__iter__"): axs = [axs]
-    for ax in np.array(axs).flat:
-        ax.set_facecolor(BEIGE)
-        for spine in ["top","right"]:    ax.spines[spine].set_visible(False)
-        for spine in ["left","bottom"]:  ax.spines[spine].set_color("#d0b8b0")
-        ax.tick_params(colors="#666")
-        for item in [ax.xaxis.label, ax.yaxis.label, ax.title]:
-            item.set_color("#2c0a0a")
+# fig_style reemplazado por _theme() de Plotly
 
 # ─────────────────────────────────────────────────────────────────────────────
 # DATA LOADING (cached)
@@ -188,50 +201,50 @@ def build_features(_df):
 
     return fe
 
-@st.cache_resource(show_spinner="Entrenando modelos (RF + GB)…")
-def train_models(_df_fe):
-    """Pipeline idéntico al notebook: scaler → split → SMOTE → RF + GB."""
+@st.cache_resource(show_spinner="Cargando modelos desde disco…")
+def load_models(_df_fe):
+    """
+    Carga los artefactos guardados por el notebook (celda 9.1).
+    Archivos esperados en la misma carpeta que este script:
+      - modelo_wine_reviews_gb.pkl
+      - modelo_wine_reviews_rf.pkl
+      - scaler_wine_reviews.pkl
+      - config_wine_reviews.json
+    """
+    base = os.path.dirname(os.path.abspath(__file__))
+
+    clf_gb = joblib.load(os.path.join(base, "modelo_wine_reviews_gb.pkl"))
+    clf_rf = joblib.load(os.path.join(base, "modelo_wine_reviews_rf.pkl"))
+    scaler = joblib.load(os.path.join(base, "scaler_wine_reviews.pkl"))
+
+    with open(os.path.join(base, "config_wine_reviews.json")) as f:
+        cfg = json.load(f)
+
+    thr_gb = float(cfg.get("optimal_threshold_gb", cfg.get("optimal_threshold", 0.5)))
+    thr_rf = float(cfg.get("optimal_threshold_rf", 0.5))
+
+    # Reconstruir X_test / y_test con el mismo split del notebook
     X = _df_fe[FEATURE_COLS].copy()
     y = _df_fe["quality_binary"].copy()
     mask = X.notna().all(axis=1) & y.notna()
     X, y = X[mask], y[mask]
+    Xs = pd.DataFrame(scaler.transform(X), columns=FEATURE_COLS, index=X.index)
+    _, Xte, _, yte = train_test_split(Xs, y, test_size=0.2, random_state=42, stratify=y)
 
-    scaler = StandardScaler()
-    Xs = pd.DataFrame(scaler.fit_transform(X), columns=FEATURE_COLS, index=X.index)
+    yp_rf  = clf_rf.predict(Xte);  ypr_rf = clf_rf.predict_proba(Xte)
+    yp_gb  = clf_gb.predict(Xte);  ypr_gb = clf_gb.predict_proba(Xte)
 
-    Xtr, Xte, ytr, yte = train_test_split(Xs, y, test_size=0.2, random_state=42, stratify=y)
-
-    smote = SMOTE(random_state=42, k_neighbors=5)
-    Xtr_b, ytr_b = smote.fit_resample(Xtr, ytr)
-
-    clf_rf = RandomForestClassifier(
-        n_estimators=200, max_depth=12, min_samples_split=5,
-        min_samples_leaf=2, random_state=42, n_jobs=-1)
-    clf_rf.fit(Xtr_b, ytr_b)
-
-    clf_gb = GradientBoostingClassifier(
-        n_estimators=200, learning_rate=0.05, max_depth=6,
-        min_samples_split=10, min_samples_leaf=5,
-        subsample=0.8, random_state=42)
-    clf_gb.fit(Xtr_b, ytr_b)
-
-    yp_rf = clf_rf.predict(Xte);  ypr_rf = clf_rf.predict_proba(Xte)
-    yp_gb = clf_gb.predict(Xte);  ypr_gb = clf_gb.predict_proba(Xte)
-
-    thrs = np.linspace(0, 1, 50)
-    f1_rf = [f1_score(yte,(ypr_rf[:,1]>=t).astype(int),zero_division=0) for t in thrs]
-    f1_gb = [f1_score(yte,(ypr_gb[:,1]>=t).astype(int),zero_division=0) for t in thrs]
-    thr_rf = thrs[np.argmax(f1_rf)]
-    thr_gb = thrs[np.argmax(f1_gb)]
-    yp_rf_opt = (ypr_rf[:,1] >= thr_rf).astype(int)
-    yp_gb_opt = (ypr_gb[:,1] >= thr_gb).astype(int)
+    thrs   = np.linspace(0, 1, 50)
+    f1_rf  = [f1_score(yte, (ypr_rf[:,1]>=t).astype(int), zero_division=0) for t in thrs]
+    f1_gb  = [f1_score(yte, (ypr_gb[:,1]>=t).astype(int), zero_division=0) for t in thrs]
 
     return dict(
         scaler=scaler, clf_rf=clf_rf, clf_gb=clf_gb,
-        Xtr_bal=Xtr_b, ytr_bal=ytr_b, Xte=Xte, yte=yte,
-        yp_rf=yp_rf, ypr_rf=ypr_rf,
-        yp_gb=yp_gb, ypr_gb=ypr_gb,
-        yp_rf_opt=yp_rf_opt, yp_gb_opt=yp_gb_opt,
+        Xtr_bal=None, ytr_bal=None, Xte=Xte, yte=yte,
+        yp_rf=yp_rf,  ypr_rf=ypr_rf,
+        yp_gb=yp_gb,  ypr_gb=ypr_gb,
+        yp_rf_opt=(ypr_rf[:,1] >= thr_rf).astype(int),
+        yp_gb_opt=(ypr_gb[:,1] >= thr_gb).astype(int),
         thr_rf=thr_rf, thr_gb=thr_gb,
         thrs=thrs, f1_rf=f1_rf, f1_gb=f1_gb,
     )
@@ -303,7 +316,7 @@ with st.sidebar:
 # ─────────────────────────────────────────────────────────────────────────────
 df_raw = load_raw()
 df_fe  = build_features(df_raw)
-p      = train_models(df_fe)
+p      = load_models(df_fe)
 cl     = run_clustering(df_fe)
 df_fe  = cl["df_fe"]
 
@@ -338,27 +351,45 @@ if page == "Resumen ejecutivo":
     sec("Distribución de puntuaciones")
     col1, col2 = st.columns([1.6, 1])
     with col1:
-        pts_d = df_raw["points"].value_counts().sort_index()
-        fig, ax = plt.subplots(figsize=(8, 3.5))
-        colors = [WINE_DARK if q >= THRESHOLD else "#c9a89a" for q in pts_d.index]
-        bars = ax.bar(pts_d.index, pts_d.values, color=colors, edgecolor="white", linewidth=1.2, width=0.75)
-        for b, v in zip(bars, pts_d.values):
-            ax.text(b.get_x()+b.get_width()/2, b.get_height()+150,
-                    f"{v:,}", ha="center", fontsize=7.5, color="#555")
-        ax.axvline(THRESHOLD-0.5, color=WINE_DARK, linestyle="--", linewidth=1.5, label=f"Threshold={THRESHOLD}")
-        ax.set_xlabel("Puntuación"); ax.set_ylabel("Reseñas")
-        ax.set_title("Distribución de puntuaciones (rojo oscuro = Alta Calidad ≥90)", fontsize=10)
-        ax.legend(fontsize=8); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        pts_d = df_raw["points"].value_counts().sort_index().reset_index()
+        pts_d.columns = ["pts", "count"]
+        x_vals  = pts_d["pts"].tolist()
+        y_vals  = pts_d["count"].tolist()
+        colors  = [WINE_DARK if q >= THRESHOLD else "#c9a89a" for q in x_vals]
+        labels  = [f"{v:,}" for v in y_vals]
+        fig = go.Figure()
+        fig.add_trace(go.Bar(
+            x=x_vals, y=y_vals,
+            marker_color=colors, marker_line_color="white", marker_line_width=1.2,
+            width=0.75,
+            text=labels, textposition="outside",
+            textfont=dict(size=7.5, color="#555"), cliponaxis=False,
+            showlegend=False,
+        ))
+        # Línea threshold como scatter invisible para que aparezca en leyenda
+        fig.add_trace(go.Scatter(
+            x=[THRESHOLD - 0.5, THRESHOLD - 0.5], y=[0, max(y_vals) * 1.15],
+            mode="lines", line=dict(color=WINE_DARK, width=1.5, dash="dash"),
+            name=f"Threshold={THRESHOLD}",
+        ))
+        fig.update_layout(
+            title="Distribución de puntuaciones (rojo oscuro = Alta Calidad ≥90)",
+            xaxis_title="Puntuación", yaxis_title="Reseñas",
+            showlegend=True,
+            legend=dict(x=0.78, y=0.98, bgcolor="rgba(0,0,0,0)"),
+            yaxis=dict(range=[0, max(y_vals) * 1.22]),
+        )
+        _theme(fig, height=340, rmargin=40); st.plotly_chart(fig, use_container_width=True)
 
     with col2:
-        fig, ax = plt.subplots(figsize=(4, 4))
-        ax.pie([low, high],
-               labels=["Calidad Estándar\n(<90)","Alta Calidad\n(≥90)"],
-               colors=["#c9a89a", WINE_DARK],
-               autopct="%1.1f%%", startangle=90,
-               wedgeprops={"edgecolor":"white","linewidth":2})
-        ax.set_title("Clasificación binaria", fontsize=10)
-        fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        fig = go.Figure(go.Pie(
+            labels=["Calidad Estándar (<90)", "Alta Calidad (≥90)"],
+            values=[low, high],
+            marker=dict(colors=["#c9a89a", WINE_DARK], line=dict(color="white", width=3)),
+            textinfo="label+percent", textfont_size=12, hole=0, sort=False,
+        ))
+        fig.update_layout(title="Clasificación binaria", showlegend=False)
+        _theme_ng(fig, height=340); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Estadísticas descriptivas")
@@ -381,10 +412,16 @@ if page == "Resumen ejecutivo":
         (col2, df_raw["variety"].value_counts().head(15), "Top 15 variedades por reseñas", "#2e7d32"),
     ]:
         with col:
-            fig, ax = plt.subplots(figsize=(6, 4.5))
-            ax.barh(grp.index[::-1], grp.values[::-1], color=color, alpha=0.85)
-            ax.set_xlabel("Nº reseñas"); ax.set_title(title, fontsize=10, fontweight="bold")
-            ax.grid(alpha=0.3, axis="x"); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+            df_plot = grp.reset_index(); df_plot.columns = ["nombre","count"]
+            df_plot = df_plot.sort_values("count")
+            fig = go.Figure(go.Bar(
+                x=df_plot["count"], y=df_plot["nombre"], orientation="h",
+                marker_color=color, marker_line_width=0, opacity=0.88,
+                text=df_plot["count"].apply(lambda v: f"{v:,.0f}"),
+                textposition="outside", textfont=dict(size=9, color="#555"), cliponaxis=False,
+            ))
+            fig.update_layout(title=title, xaxis_title="Nº reseñas", showlegend=False)
+            _theme(fig, height=450, rmargin=70); st.plotly_chart(fig, use_container_width=True)
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 2. EDA — DISTRIBUCIONES
@@ -398,20 +435,34 @@ elif page == "EDA — Distribuciones":
 
     col1, col2 = st.columns(2)
     with col1:
-        fig, ax = plt.subplots(figsize=(6, 3.5))
-        ax.hist(data, bins=40, alpha=0.75, color=WINE_DARK, edgecolor="white", density=True)
-        data.plot(kind="density", ax=ax, color=WINE_MID, linewidth=2)
-        ax.axvline(data.mean(),   color="#333", linestyle="--", linewidth=1.2, label=f"Media: {data.mean():.2f}")
-        ax.axvline(data.median(), color="#888", linestyle=":",  linewidth=1.2, label=f"Mediana: {data.median():.2f}")
-        ax.set_title(f"Distribución — {var_sel}", fontsize=10); ax.legend(fontsize=8)
-        fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        data_arr = data.values  # numpy array para cálculos
+        kde_x = np.linspace(data_arr.min(), data_arr.max(), 300)
+        kde_y = stats.gaussian_kde(data_arr)(kde_x)
+        fig = go.Figure()
+        fig.add_trace(go.Histogram(
+            x=data_arr.tolist(), nbinsx=40, histnorm="probability density",
+            marker_color=WINE_DARK, opacity=0.72,
+            marker_line_color="white", marker_line_width=0.8,
+            name="Histograma",
+        ))
+        fig.add_trace(go.Scatter(
+            x=kde_x.tolist(), y=kde_y.tolist(), mode="lines",
+            line=dict(color=WINE_MID, width=2.5), name="KDE",
+        ))
+        fig.add_vline(x=float(data_arr.mean()), line_color="#333", line_dash="dash",
+            annotation_text=f"Media: {data_arr.mean():.2f}", annotation_position="top right")
+        fig.add_vline(x=float(np.median(data_arr)), line_color="#777", line_dash="dot",
+            annotation_text=f"Mediana: {np.median(data_arr):.2f}", annotation_position="top left")
+        fig.update_layout(title=f"Distribución — {var_sel}", barmode="overlay")
+        _theme(fig, height=320, showlegend=True); st.plotly_chart(fig, use_container_width=True)
     with col2:
-        fig, ax = plt.subplots(figsize=(6, 3.5))
-        bp = ax.boxplot(data, vert=True, patch_artist=True, widths=0.5)
-        bp["boxes"][0].set_facecolor(WINE_DARK+"55")
-        bp["medians"][0].set_color(WINE_DARK); bp["medians"][0].set_linewidth(2)
-        ax.set_title(f"Boxplot — {var_sel}", fontsize=10); ax.set_xticklabels([""])
-        fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        fig = go.Figure(go.Box(
+            y=data_arr.tolist(), name=var_sel,
+            marker_color=WINE_DARK, line_color=WINE_DARK,
+            fillcolor=_rgba(WINE_DARK, 0.3), boxmean=True,
+        ))
+        fig.update_layout(title=f"Boxplot — {var_sel}", showlegend=False)
+        _theme(fig, height=320); st.plotly_chart(fig, use_container_width=True)
 
     sk = stats.skew(data); kt = stats.kurtosis(data)
     tipo = "Simétrica" if abs(sk)<0.5 else ("Asimétrica derecha" if sk>0 else "Asimétrica izquierda")
@@ -423,32 +474,43 @@ elif page == "EDA — Distribuciones":
 
     hr()
     sec("Distribuciones — todas las variables numéricas")
-    fig, axes = plt.subplots(2, 2, figsize=(13, 8))
-    fig.patch.set_facecolor(BEIGE)
-    for idx, col in enumerate(["points","price","desc_length","desc_word_count"]):
-        r, c = idx//2, idx%2; ax = axes[r,c]
+    fig = make_subplots(rows=2, cols=2,
+        subplot_titles=["points","price (<300)","desc_length","desc_word_count"])
+    for (r,c_), col in zip([(1,1),(1,2),(2,1),(2,2)],
+                            ["points","price","desc_length","desc_word_count"]):
         d = df_raw[col].dropna()
         if col == "price": d = d[d<300]
-        ax.set_facecolor(BEIGE)
-        ax.hist(d, bins=35, alpha=0.75, color=WINE_DARK, edgecolor="white", density=True)
-        d.plot(kind="density", ax=ax, color=WINE_MID, linewidth=1.5)
-        ax.set_title(col, fontsize=10, fontweight="bold", color="#2c0a0a")
-        ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
-    plt.suptitle("Distribuciones de variables numéricas", fontsize=12, color="#2c0a0a")
-    plt.tight_layout(); st.pyplot(fig)
+        d_arr = d.values
+        kx = np.linspace(d_arr.min(), d_arr.max(), 200)
+        fig.add_trace(go.Histogram(
+            x=d_arr.tolist(), nbinsx=35, histnorm="probability density",
+            marker_color=WINE_DARK, opacity=0.72,
+            marker_line_color="white", marker_line_width=0.5, showlegend=False,
+        ), row=r, col=c_)
+        fig.add_trace(go.Scatter(
+            x=kx.tolist(), y=stats.gaussian_kde(d_arr)(kx).tolist(), mode="lines",
+            line=dict(color=WINE_MID, width=2), showlegend=False,
+        ), row=r, col=c_)
+    fig.update_layout(title="Distribuciones de variables numéricas")
+    _theme(fig, height=520); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Puntuación media por catador (≥200 reseñas)")
     taster_avg = (df_raw.groupby("taster_name")["points"]
                   .agg(["mean","count"]).dropna()
-                  .query("count >= 200").sort_values("mean"))
-    fig, ax = plt.subplots(figsize=(8, 5))
-    ax.barh(taster_avg.index, taster_avg["mean"], color=WINE_DARK, alpha=0.85)
-    ax.axvline(df_raw["points"].mean(), color=NAVY, linestyle="--",
-               linewidth=1.5, label=f"Media global: {df_raw['points'].mean():.1f}")
-    ax.set_xlabel("Puntuación promedio"); ax.legend(fontsize=9)
-    ax.set_title("Sesgo del catador — puntuación promedio", fontsize=10, fontweight="bold")
-    fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+                  .query("count >= 200").sort_values("mean").reset_index())
+    fig = go.Figure(go.Bar(
+        x=taster_avg["mean"].tolist(), y=taster_avg["taster_name"].tolist(), orientation="h",
+        marker_color=WINE_DARK, opacity=0.88, marker_line_width=0,
+        text=taster_avg["mean"].apply(lambda v: f"{v:.1f}").tolist(),
+        textposition="outside", textfont=dict(size=10, color="#444"), cliponaxis=False,
+    ))
+    fig.add_vline(x=float(df_raw["points"].mean()), line_color=NAVY, line_dash="dash",
+        annotation_text=f"Media global: {df_raw['points'].mean():.1f}", annotation_position="top right")
+    fig.update_layout(title="Sesgo del catador — puntuación promedio",
+                      xaxis_title="Puntuación promedio", showlegend=False,
+                      xaxis=dict(range=[86, 92]))
+    _theme(fig, height=420, rmargin=80); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Puntuación promedio por rango de precio")
@@ -456,15 +518,20 @@ elif page == "EDA — Distribuciones":
     df_clean["price_bin"] = pd.cut(df_clean["price"],
         bins=[0,15,30,50,100,200,300,10000],
         labels=["<15","15-30","30-50","50-100","100-200","200-300",">300"])
-    ps = df_clean.groupby("price_bin", observed=True)["points"].agg(["mean","std"])
-    fig, ax = plt.subplots(figsize=(8, 3.5))
-    ax.bar(ps.index, ps["mean"], color=WINE_DARK, alpha=0.85, edgecolor="white")
-    ax.errorbar(range(len(ps)), ps["mean"], yerr=ps["std"],
-                fmt="none", color="#333", capsize=4, linewidth=1)
-    ax.axhline(THRESHOLD, color="red", linestyle="--", linewidth=1.5, label=f"Threshold={THRESHOLD}")
-    ax.set_xlabel("Rango precio (USD)"); ax.set_ylabel("Puntuación promedio")
-    ax.set_title("Puntuación por rango de precio", fontsize=10, fontweight="bold")
-    ax.legend(fontsize=9); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+    ps = df_clean.groupby("price_bin", observed=True)["points"].agg(["mean","std"]).reset_index()
+    fig = go.Figure(go.Bar(
+        x=ps["price_bin"].astype(str).tolist(), y=ps["mean"].tolist(),
+        error_y=dict(type="data", array=ps["std"].tolist(), visible=True, color="#555"),
+        marker_color=WINE_DARK, opacity=0.88, marker_line_width=0,
+        text=ps["mean"].apply(lambda v: f"{v:.1f}").tolist(),
+        textposition="outside", textfont=dict(size=10, color="#444"), cliponaxis=False,
+    ))
+    fig.add_hline(y=THRESHOLD, line_color="red", line_dash="dash",
+        annotation_text=f"Threshold={THRESHOLD}")
+    fig.update_layout(title="Puntuación por rango de precio",
+                      xaxis_title="Rango precio (USD)", yaxis_title="Puntuación promedio",
+                      showlegend=False)
+    _theme(fig, height=340, rmargin=60); st.plotly_chart(fig, use_container_width=True)
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 3. EDA — CORRELACIONES & TEXTO
@@ -474,25 +541,32 @@ elif page == "EDA — Correlaciones & Texto":
     num_cols = ["points","price","desc_length","desc_word_count",
                 "taster_avg_rating","taster_review_count"]
     corr_m = df_raw[num_cols].corr()
-    fig, ax = plt.subplots(figsize=(8, 6))
-    sns.heatmap(corr_m, annot=True, fmt=".3f", cmap="RdBu_r", center=0,
-                linewidths=0.5, linecolor="white", vmin=-1, vmax=1,
-                square=True, ax=ax, annot_kws={"size":8})
-    ax.set_title("Correlaciones entre variables numéricas", fontsize=10, color="#2c0a0a")
-    fig.patch.set_facecolor(BEIGE); ax.set_facecolor(BEIGE)
-    plt.tight_layout(); st.pyplot(fig)
+    fig = go.Figure(go.Heatmap(
+        z=corr_m.values.tolist(), x=corr_m.columns.tolist(), y=corr_m.index.tolist(),
+        colorscale="RdBu", zmin=-1, zmax=1, zmid=0,
+        text=corr_m.values.tolist(), texttemplate="%{text:.2f}",
+        textfont_size=10, colorbar_title="r",
+    ))
+    fig.update_layout(title="Correlaciones entre variables numéricas")
+    _theme_ng(fig, height=420); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Correlación con la variable objetivo (points)")
-    cp = corr_m["points"].drop("points").sort_values()
-    fig, ax = plt.subplots(figsize=(7, 3.5))
-    ax.barh(cp.index, cp.values,
-            color=[WINE_DARK if v>0 else NAVY for v in cp.values], alpha=0.85)
-    ax.axvline(0,   color="#888", linewidth=0.8)
-    ax.axvline(0.15, color=WINE_DARK, linestyle="--", linewidth=1, alpha=0.6, label="|r|=0.15")
-    ax.axvline(-0.15, color=NAVY, linestyle="--", linewidth=1, alpha=0.6)
-    ax.set_title("Pearson r con points", fontsize=10, fontweight="bold")
-    ax.legend(fontsize=8); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+    cp = corr_m["points"].drop("points").sort_values().reset_index()
+    cp.columns = ["variable","r"]
+    cp["color"] = cp["r"].apply(lambda v: WINE_DARK if v > 0 else NAVY)
+    fig = go.Figure(go.Bar(
+        x=cp["r"].tolist(), y=cp["variable"].tolist(), orientation="h",
+        marker_color=cp["color"].tolist(), opacity=0.88, marker_line_width=0,
+        text=cp["r"].apply(lambda v: f"{v:+.3f}").tolist(),
+        textposition="outside", textfont=dict(size=10, color="#444"), cliponaxis=False,
+    ))
+    fig.add_vline(x=0, line_color="#888", line_width=0.8)
+    fig.add_vline(x=0.15,  line_color=WINE_DARK, line_dash="dash",
+                  annotation_text="|r|=0.15", annotation_position="top right")
+    fig.add_vline(x=-0.15, line_color=NAVY, line_dash="dash")
+    fig.update_layout(title="Pearson r con points", showlegend=False)
+    _theme(fig, height=320, rmargin=90); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Puntuación por país y variedad")
@@ -504,12 +578,20 @@ elif page == "EDA — Correlaciones & Texto":
         (col2, df_raw[df_raw["variety"].isin(top15v)], "variety", "Puntuación media por variedad", "#2e7d32"),
     ]:
         with col:
-            g = sub.groupby(grp_col)["points"].mean().sort_values()
-            fig, ax = plt.subplots(figsize=(6, 5))
-            ax.barh(g.index, g.values, color=color, alpha=0.85)
-            ax.axvline(df_raw["points"].mean(), color="red", linestyle="--", linewidth=1.2)
-            ax.set_xlabel("Puntuación promedio"); ax.set_title(title, fontsize=10, fontweight="bold")
-            fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+            g = sub.groupby(grp_col)["points"].mean().sort_values().reset_index()
+            g.columns = [grp_col, "mean"]
+            fig = go.Figure(go.Bar(
+                x=g["mean"].tolist(), y=g[grp_col].tolist(), orientation="h",
+                marker_color=color, opacity=0.88, marker_line_width=0,
+                text=g["mean"].apply(lambda v: f"{v:.1f}").tolist(),
+                textposition="outside", textfont=dict(size=10, color="#444"), cliponaxis=False,
+            ))
+            fig.add_vline(x=float(df_raw["points"].mean()), line_color="red",
+                          line_dash="dash", line_width=1.2,
+                          annotation_text=f"Media: {df_raw['points'].mean():.1f}")
+            fig.update_layout(title=title, xaxis_title="Puntuación promedio",
+                              showlegend=False, xaxis=dict(range=[80, 93]))
+            _theme(fig, height=460, rmargin=80); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Análisis de texto — palabras más frecuentes en reseñas")
@@ -527,19 +609,18 @@ elif page == "EDA — Correlaciones & Texto":
         return result
 
     top_words = compute_top_words(df_raw)
-    fig, axes = plt.subplots(1, 2, figsize=(14, 6))
-    fig.patch.set_facecolor(BEIGE)
-    for ax, (lbl, tw), color in zip(
-        axes, top_words.items(), [WINE_DARK, NAVY]
-    ):
-        ws = [w for w, _ in tw]; cs = [c for _, c in tw]
-        ax.set_facecolor(BEIGE)
-        ax.barh(ws[::-1], cs[::-1], color=color, alpha=0.85)
-        ax.set_xlabel("Frecuencia"); ax.set_title(f"Top 20 palabras — {lbl}", fontsize=9, fontweight="bold", color="#2c0a0a")
-        ax.spines["top"].set_visible(False); ax.spines["right"].set_visible(False)
-        ax.grid(alpha=0.3, axis="x")
-    plt.suptitle("Vocabulario característico por clase de calidad", fontsize=12, color="#2c0a0a")
-    plt.tight_layout(); st.pyplot(fig)
+    col1_tw, col2_tw = st.columns(2)
+    for col_tw, (lbl, tw), color in zip([col1_tw, col2_tw], top_words.items(), [WINE_DARK, NAVY]):
+        with col_tw:
+            ws = [w for w, _ in tw]; cs = [c for _, c in tw]
+            fig = go.Figure(go.Bar(
+                x=cs[::-1], y=ws[::-1], orientation="h",
+                marker_color=color, opacity=0.88, marker_line_width=0,
+                text=[f"{v:,}" for v in cs[::-1]],
+                textposition="outside", textfont=dict(size=9, color="#555"), cliponaxis=False,
+            ))
+            fig.update_layout(title=f"Top 20 palabras — {lbl}", xaxis_title="Frecuencia", showlegend=False)
+            _theme(fig, height=500, rmargin=70); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Sesgo del catador")
@@ -560,57 +641,59 @@ elif page == "Clustering":
     sec("Selección de k — método del codo + silhouette (muestra 5k)")
     col1, col2 = st.columns(2)
     with col1:
-        fig, ax = plt.subplots(figsize=(5, 3))
-        ax.plot(range(2,9), cl["inertias"], "o-", color=WINE_DARK, linewidth=2, markersize=6)
-        ax.set_xlabel("k"); ax.set_ylabel("Inercia"); ax.set_title("Método del codo", fontsize=10)
-        fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        fig = go.Figure(go.Scatter(x=list(range(2,9)), y=cl["inertias"], mode="lines+markers",
+            line=dict(color=WINE_DARK, width=2), marker=dict(size=7, color=WINE_DARK)))
+        fig.update_layout(title="Método del codo", xaxis_title="k", yaxis_title="Inercia", showlegend=False)
+        _theme(fig, height=300); st.plotly_chart(fig, use_container_width=True)
     with col2:
-        fig, ax = plt.subplots(figsize=(5, 3))
-        ax.plot(range(2,9), cl["silhouettes"], "o-", color="#2e7d32", linewidth=2, markersize=6)
-        ax.axhline(cl["sil4"], color=WINE_DARK, linestyle="--",
-                   linewidth=1.2, label=f"k=4: {cl['sil4']:.3f}")
-        ax.set_xlabel("k"); ax.set_ylabel("Silhouette Score")
-        ax.set_title("Silhouette por k (muestra)", fontsize=10); ax.legend(fontsize=8)
-        fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        fig = go.Figure(go.Scatter(x=list(range(2,9)), y=cl["silhouettes"], mode="lines+markers",
+            line=dict(color="#2e7d32", width=2), marker=dict(size=7, color="#2e7d32")))
+        fig.add_hline(y=cl["sil4"], line_color=WINE_DARK, line_dash="dash",
+                      annotation_text=f"k=4: {cl['sil4']:.3f}")
+        fig.update_layout(title="Silhouette por k (muestra)", xaxis_title="k",
+                          yaxis_title="Silhouette Score", showlegend=False)
+        _theme(fig, height=300); st.plotly_chart(fig, use_container_width=True)
 
-    c1,c2,c3,c4 = st.columns(4)
+    c1,c2,c3,c4,c5 = st.columns(5)
     sub_cl = df_fe[df_fe["cluster"]>=0]
     with c1: kpi("Silhouette (k=4)", f"{cl['sil4']:.4f}", ">0.3 = estructura razonable")
     for i, (cid, lbl) in enumerate(cl["label_map"].items()):
         n = (sub_cl["cluster"]==cid).sum()
-        with [c2,c3,c4][i]: kpi(lbl.split("—")[0].strip(), f"{n:,}", f"{sub_cl[sub_cl['cluster']==cid]['quality_binary'].mean()*100:.1f}% alta calidad")
+        with [c2,c3,c4,c5][i]: kpi(lbl.split("—")[0].strip(), f"{n:,}", f"{sub_cl[sub_cl['cluster']==cid]['quality_binary'].mean()*100:.1f}% alta calidad")
 
     hr()
     sec("Segmentación: Precio log vs Puntuación")
     col1, col2 = st.columns(2)
-    sample_vis = sub_cl.sample(n=min(8000, len(sub_cl)), random_state=42)
+    sample_vis = sub_cl.sample(n=min(8000, len(sub_cl)), random_state=42).reset_index(drop=True)
     with col1:
-        fig, ax = plt.subplots(figsize=(6, 4.5))
-        for lbl, grp in sample_vis.groupby("cluster_label"):
-            short = lbl.split("—")[0].strip()
-            col_key = next((k for k in CLUSTER_PAL if lbl in k), "Sin datos")
-            ax.scatter(grp["price_log"], grp["points"],
-                       color=CLUSTER_PAL.get(col_key, "#ccc"),
-                       s=10, alpha=0.45, label=short, edgecolors="none")
-        ax.axhline(THRESHOLD, color="red", linestyle="--", linewidth=1, alpha=0.6)
-        ax.set_xlabel("log(1 + Precio)"); ax.set_ylabel("Puntuación")
-        ax.set_title("Clusters: precio vs puntuación", fontsize=10, fontweight="bold")
-        ax.legend(fontsize=7, loc="upper left"); fig_style(fig, ax)
-        plt.tight_layout(); st.pyplot(fig)
+        fig = go.Figure()
+        for lbl, color in CLUSTER_PAL.items():
+            if lbl == "Sin datos":
+                continue
+            sub_s = sample_vis[sample_vis["cluster_label"] == lbl]
+            if len(sub_s) == 0:
+                continue
+            fig.add_trace(go.Scatter(
+                x=sub_s["price_log"].tolist(), y=sub_s["points"].tolist(),
+                mode="markers", name=lbl,
+                marker=dict(color=color, size=4, opacity=0.45),
+            ))
+        fig.add_hline(y=THRESHOLD, line_color="red", line_dash="dash", line_width=1, opacity=0.6)
+        fig.update_layout(title="Clusters: precio vs puntuación",
+                          xaxis_title="log(1+Precio)", yaxis_title="Puntuación")
+        _theme(fig, height=420, showlegend=True); st.plotly_chart(fig, use_container_width=True)
 
     with col2:
-        fig, ax = plt.subplots(figsize=(6, 4.5))
-        for i, (cid, lbl) in enumerate(cl["label_map"].items()):
+        fig = go.Figure()
+        for cid, lbl in cl["label_map"].items():
             sub_c = sub_cl[sub_cl["cluster"]==cid]["points"]
-            col_key = next((k for k in CLUSTER_PAL if lbl in k), "Sin datos")
-            ax.boxplot(sub_c, positions=[i], patch_artist=True, widths=0.5,
-                       boxprops=dict(facecolor=list(CLUSTER_PAL.values())[i], alpha=0.85),
-                       medianprops=dict(color="white", linewidth=2))
-        ax.set_xticks(range(4))
-        ax.set_xticklabels(["Perfil D","Perfil C","Perfil B","Perfil A"], fontsize=9)
-        ax.set_ylabel("Puntuación")
-        ax.set_title("Distribución de puntuación por perfil", fontsize=10, fontweight="bold")
-        fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+            ck = next((k for k in CLUSTER_PAL if lbl in k), "Sin datos")
+            chx = CLUSTER_PAL.get(ck, "#ccc")
+            fig.add_trace(go.Box(y=sub_c.tolist(), name=lbl.split("—")[0].strip(),
+                marker_color=chx, line_color=chx,
+                fillcolor=_rgba(chx, 0.5), boxmean=True, showlegend=False))
+        fig.update_layout(title="Distribución de puntuación por perfil", yaxis_title="Puntuación")
+        _theme(fig, height=420, rmargin=40); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Perfil promedio por cluster")
@@ -639,22 +722,25 @@ elif page == "Modelos — Entrenamiento":
     4. **SMOTE** — balanceo solo sobre entrenamiento
     """)
     c1,c2,c3,c4 = st.columns(4)
-    with c1: kpi("Features", str(len(FEATURE_COLS)))
-    with c2: kpi("Train balanceado", f"{len(p['Xtr_bal']):,}")
-    with c3: kpi("Test", f"{len(p['Xte']):,}")
-    with c4: kpi("Ratio tras SMOTE", "1:1")
+    with c1: kpi("Features",        str(len(FEATURE_COLS)))
+    with c2: kpi("Modelos",         "RF + GB (cargados)")
+    with c3: kpi("Test set",        f"{len(p['Xte']):,}")
+    with c4: kpi("Threshold GB",    f"{p['thr_gb']:.2f}")
 
     hr()
     sec("Importancia de features — Random Forest")
     fi_rf = pd.DataFrame({"Feature":FEATURE_COLS,
                            "Importancia":p["clf_rf"].feature_importances_}
-                          ).sort_values("Importancia", ascending=False)
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    ax.barh(fi_rf["Feature"][::-1], fi_rf["Importancia"][::-1],
-            color=WINE_DARK, alpha=0.85)
-    ax.set_xlabel("Importancia relativa")
-    ax.set_title("Feature importance — Random Forest", fontsize=10, fontweight="bold")
-    ax.grid(alpha=0.3, axis="x"); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+                          ).sort_values("Importancia")
+    fig = go.Figure(go.Bar(
+        x=fi_rf["Importancia"], y=fi_rf["Feature"], orientation="h",
+        marker_color=WINE_DARK, opacity=0.88, marker_line_width=0,
+        text=fi_rf["Importancia"].apply(lambda v: f"{v:.3f}"),
+        textposition="outside", textfont=dict(size=9, color="#444"), cliponaxis=False,
+    ))
+    fig.update_layout(title="Feature importance — Random Forest",
+                      xaxis_title="Importancia relativa", showlegend=False)
+    _theme(fig, height=420, rmargin=70); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Importancia de features — Gradient Boosting")
@@ -663,22 +749,25 @@ elif page == "Modelos — Entrenamiento":
                           ).sort_values("Importancia", ascending=False)
     col1, col2 = st.columns(2)
     with col1:
-        fig, ax = plt.subplots(figsize=(6, 4.5))
-        top10 = fi_gb.head(10)
-        ax.barh(top10["Feature"][::-1], top10["Importancia"][::-1],
-                color=WINE_DARK, alpha=0.85)
-        ax.set_xlabel("Importancia relativa")
-        ax.set_title("Top 10 — Gradient Boosting", fontsize=10, fontweight="bold")
-        ax.grid(alpha=0.3, axis="x"); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        top10 = fi_gb.head(10).sort_values("Importancia")
+        fig = go.Figure(go.Bar(
+            x=top10["Importancia"], y=top10["Feature"], orientation="h",
+            marker_color=WINE_DARK, opacity=0.88, marker_line_width=0,
+            text=top10["Importancia"].apply(lambda v: f"{v:.3f}"),
+            textposition="outside", textfont=dict(size=9, color="#444"), cliponaxis=False,
+        ))
+        fig.update_layout(title="Top 10 — Gradient Boosting",
+                          xaxis_title="Importancia relativa", showlegend=False)
+        _theme(fig, height=380, rmargin=70); st.plotly_chart(fig, use_container_width=True)
     with col2:
         cum = fi_gb["Importancia"].cumsum().values
-        fig, ax = plt.subplots(figsize=(6, 4.5))
-        ax.plot(range(1,len(cum)+1), cum*100, "o-", color=WINE_DARK, markersize=5)
-        ax.axhline(80, color="red",    linestyle="--", linewidth=1, label="80%")
-        ax.axhline(95, color="orange", linestyle="--", linewidth=1, label="95%")
-        ax.set_xlabel("Nº features"); ax.set_ylabel("Importancia acumulada (%)")
-        ax.set_title("Importancia acumulada — GB", fontsize=10, fontweight="bold")
-        ax.legend(fontsize=9); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        fig = go.Figure(go.Scatter(x=list(range(1,len(cum)+1)), y=cum*100,
+            mode="lines+markers", line=dict(color=WINE_DARK, width=2), marker=dict(size=6)))
+        fig.add_hline(y=80, line_color="red",    line_dash="dash", annotation_text="80%")
+        fig.add_hline(y=95, line_color="orange", line_dash="dash", annotation_text="95%")
+        fig.update_layout(title="Importancia acumulada — GB",
+                          xaxis_title="Nº features", yaxis_title="Importancia acumulada (%)", showlegend=False)
+        _theme(fig, height=380); st.plotly_chart(fig, use_container_width=True)
 
     n80 = int((cum>=0.80).argmax())+1; n95 = int((cum>=0.95).argmax())+1
     c1,c2 = st.columns(2)
@@ -688,20 +777,20 @@ elif page == "Modelos — Entrenamiento":
     hr()
     sec("Matrices de confusión")
     col1, col2 = st.columns(2)
-    for col, pred, title, cmap in [
-        (col1, p["yp_rf"], "Random Forest", "Blues"),
-        (col2, p["yp_gb"], "Gradient Boosting", "RdPu"),
+    for col, pred, title, cs in [
+        (col1, p["yp_rf"], "Random Forest",     [[0,BEIGE_C],[1,NAVY]]),
+        (col2, p["yp_gb"], "Gradient Boosting", [[0,BEIGE_C],[1,WINE_DARK]]),
     ]:
         with col:
             cm = confusion_matrix(p["yte"], pred)
-            fig, ax = plt.subplots(figsize=(4.5, 3.5))
-            sns.heatmap(cm, annot=True, fmt="d", cmap=cmap, ax=ax,
-                        xticklabels=["Estándar","Alta"],
-                        yticklabels=["Estándar","Alta"],
-                        linewidths=0.5, linecolor="white")
-            ax.set_title(f"Conf. matrix — {title}", fontsize=9, fontweight="bold")
-            ax.set_xlabel("Predicción"); ax.set_ylabel("Real")
-            fig.patch.set_facecolor(BEIGE); plt.tight_layout(); st.pyplot(fig)
+            lbls = ["Estándar","Alta"]
+            fig = go.Figure(go.Heatmap(
+                z=cm[::-1].tolist(), x=lbls, y=lbls[::-1], colorscale=cs,
+                text=cm[::-1].tolist(), texttemplate="%{text:,}", textfont_size=20, showscale=False,
+            ))
+            fig.update_layout(title=f"Conf. matrix — {title}",
+                              xaxis_title="Predicción", yaxis_title="Real")
+            _theme_ng(fig, height=300); st.plotly_chart(fig, use_container_width=True)
 
 # ═════════════════════════════════════════════════════════════════════════════
 # 6. MODELOS — EVALUACIÓN
@@ -732,44 +821,45 @@ elif page == "Modelos — Evaluación":
         sec("Curva ROC")
         fpr_rf,tpr_rf,_ = roc_curve(p["yte"], p["ypr_rf"][:,1])
         fpr_gb,tpr_gb,_ = roc_curve(p["yte"], p["ypr_gb"][:,1])
-        fig, ax = plt.subplots(figsize=(5.5, 4.5))
-        ax.plot(fpr_rf, tpr_rf, color="#607d8b", linewidth=2,
-                label=f"RF  (AUC={rf_met['ROC-AUC']:.3f})")
-        ax.plot(fpr_gb, tpr_gb, color=WINE_DARK, linewidth=2,
-                label=f"GB  (AUC={gb_met['ROC-AUC']:.3f})")
-        ax.plot([0,1],[0,1],"k--", linewidth=1, alpha=0.4)
-        ax.set_xlabel("FPR"); ax.set_ylabel("TPR"); ax.set_title("Curva ROC", fontsize=10)
-        ax.legend(fontsize=9); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=fpr_rf.tolist(), y=tpr_rf.tolist(), mode="lines",
+            line=dict(color="#607d8b", width=2), name=f"RF  (AUC={rf_met['ROC-AUC']:.3f})"))
+        fig.add_trace(go.Scatter(x=fpr_gb.tolist(), y=tpr_gb.tolist(), mode="lines",
+            line=dict(color=WINE_DARK, width=2), name=f"GB  (AUC={gb_met['ROC-AUC']:.3f})"))
+        fig.add_trace(go.Scatter(x=[0,1], y=[0,1], mode="lines",
+            line=dict(color="#aaa", width=1, dash="dash"), showlegend=False))
+        fig.update_layout(title="Curva ROC", xaxis_title="FPR", yaxis_title="TPR")
+        _theme(fig, height=360, showlegend=True); st.plotly_chart(fig, use_container_width=True)
 
     with col2:
         sec("Curva Precision-Recall")
         prec_rf,rec_rf,_ = precision_recall_curve(p["yte"], p["ypr_rf"][:,1])
         prec_gb,rec_gb,_ = precision_recall_curve(p["yte"], p["ypr_gb"][:,1])
-        fig, ax = plt.subplots(figsize=(5.5, 4.5))
-        ax.plot(rec_rf, prec_rf, color="#607d8b", linewidth=2,
-                label=f"RF  (AUC={auc(rec_rf,prec_rf):.3f})")
-        ax.plot(rec_gb, prec_gb, color=WINE_DARK, linewidth=2,
-                label=f"GB  (AUC={auc(rec_gb,prec_gb):.3f})")
-        ax.set_xlabel("Recall"); ax.set_ylabel("Precision")
-        ax.set_title("Curva Precision-Recall", fontsize=10)
-        ax.legend(fontsize=9); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=rec_rf.tolist(), y=prec_rf.tolist(), mode="lines",
+            line=dict(color="#607d8b", width=2), name=f"RF  (AUC={auc(rec_rf,prec_rf):.3f})"))
+        fig.add_trace(go.Scatter(x=rec_gb.tolist(), y=prec_gb.tolist(), mode="lines",
+            line=dict(color=WINE_DARK, width=2), name=f"GB  (AUC={auc(rec_gb,prec_gb):.3f})"))
+        fig.update_layout(title="Curva Precision-Recall", xaxis_title="Recall", yaxis_title="Precision")
+        _theme(fig, height=360, showlegend=True); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Tuning de threshold — F1 Score (interactivo)")
     thr_sel = st.slider("Mover threshold para ver impacto en F1",
                         0.0, 1.0, float(round(p["thr_gb"], 2)), 0.02)
-    fig, ax = plt.subplots(figsize=(9, 3.5))
-    ax.plot(p["thrs"], p["f1_rf"], color="#607d8b", linewidth=2, label="Random Forest")
-    ax.plot(p["thrs"], p["f1_gb"], color=WINE_DARK, linewidth=2, label="Gradient Boosting")
-    ax.axvline(p["thr_rf"], color="#607d8b", linestyle="--", linewidth=1,
-               alpha=0.7, label=f"RF óptimo: {p['thr_rf']:.2f}")
-    ax.axvline(p["thr_gb"], color=WINE_DARK, linestyle="--", linewidth=1,
-               alpha=0.7, label=f"GB óptimo: {p['thr_gb']:.2f}")
-    ax.axvline(thr_sel, color="orange", linestyle="-", linewidth=2,
-               alpha=0.9, label=f"Seleccionado: {thr_sel:.2f}")
-    ax.set_xlabel("Threshold"); ax.set_ylabel("F1-Score")
-    ax.set_title("F1-Score vs Threshold", fontsize=10, fontweight="bold")
-    ax.legend(fontsize=9); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(x=list(p["thrs"]), y=list(p["f1_rf"]), mode="lines",
+        line=dict(color="#607d8b", width=2), name="Random Forest"))
+    fig.add_trace(go.Scatter(x=list(p["thrs"]), y=list(p["f1_gb"]), mode="lines",
+        line=dict(color=WINE_DARK, width=2), name="Gradient Boosting"))
+    fig.add_vline(x=p["thr_rf"], line_color="#607d8b", line_dash="dash",
+                  annotation_text=f"RF ópt. {p['thr_rf']:.2f}")
+    fig.add_vline(x=p["thr_gb"], line_color=WINE_DARK, line_dash="dash",
+                  annotation_text=f"GB ópt. {p['thr_gb']:.2f}")
+    fig.add_vline(x=thr_sel, line_color="orange", line_width=2.5,
+                  annotation_text=f"Sel. {thr_sel:.2f}")
+    fig.update_layout(title="F1-Score vs Threshold", xaxis_title="Threshold", yaxis_title="F1-Score")
+    _theme(fig, height=340, showlegend=True); st.plotly_chart(fig, use_container_width=True)
 
     y_custom = (p["ypr_gb"][:,1] >= thr_sel).astype(int)
     c1,c2,c3 = st.columns(3)
@@ -892,20 +982,21 @@ elif page == "Pronósticos":
         results.append({"Perfil": pf["nombre"], "Prob. Alta (%)": round(pr*100,1),
                          "Predicción": "Alta Calidad" if pr>=p["thr_gb"] else "Calidad Estándar"})
 
-    fig, ax = plt.subplots(figsize=(8, 3))
-    names  = [r["Perfil"] for r in results]
-    probas = [r["Prob. Alta (%)"]/100 for r in results]
-    bar_colors = [WINE_DARK if pr>=p["thr_gb"] else "#c9a89a" for pr in probas]
-    bars = ax.barh(names, [p2*100 for p2 in probas], color=bar_colors, alpha=0.9)
-    ax.axvline(50,                 color="#888",   linestyle="--", linewidth=1, label="50%")
-    ax.axvline(p["thr_gb"]*100,   color=WINE_DARK, linestyle="--", linewidth=1.5,
-               label=f"Threshold óptimo {p['thr_gb']*100:.0f}%")
-    for bar, pr in zip(bars, probas):
-        ax.text(bar.get_width()+1, bar.get_y()+bar.get_height()/2,
-                f"{pr*100:.1f}%", va="center", fontsize=10)
-    ax.set_xlim(0, 115); ax.set_xlabel("Probabilidad de Alta Calidad (%)")
-    ax.set_title("Predicción por perfil — Gradient Boosting", fontsize=10, fontweight="bold")
-    ax.legend(fontsize=9); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+    rdf = pd.DataFrame(results)
+    fig = go.Figure(go.Bar(
+        x=rdf["Prob. Alta (%)"], y=rdf["Perfil"], orientation="h",
+        marker_color=[WINE_DARK if r>=p["thr_gb"]*100 else "#c9a89a" for r in rdf["Prob. Alta (%)"]],
+        opacity=0.9, marker_line_width=0,
+        text=rdf["Prob. Alta (%)"].apply(lambda v: f"{v:.1f}%"),
+        textposition="outside", textfont=dict(size=11, color="#333"), cliponaxis=False,
+    ))
+    fig.add_vline(x=50, line_color="#888", line_dash="dash", line_width=1)
+    fig.add_vline(x=p["thr_gb"]*100, line_color=WINE_DARK, line_dash="dash", line_width=1.5,
+                  annotation_text=f"Threshold {p['thr_gb']*100:.0f}%")
+    fig.update_layout(title="Predicción por perfil — Gradient Boosting",
+                      xaxis_title="Probabilidad de Alta Calidad (%)",
+                      xaxis_range=[0, 115], showlegend=False)
+    _theme(fig, height=280, rmargin=80); st.plotly_chart(fig, use_container_width=True)
 
     hr()
     sec("Impacto económico de errores del modelo")
@@ -931,15 +1022,28 @@ elif page == "Pronósticos":
     col1, col2 = st.columns(2)
     top15c = df_raw["country"].value_counts().head(15).index
     with col1:
-        qa = df_raw[df_raw["country"].isin(top15c)].groupby("country")["quality_binary"].mean().sort_values()
-        fig, ax = plt.subplots(figsize=(6, 4.5))
-        ax.barh(qa.index, qa.values*100, color=NAVY, alpha=0.85)
-        ax.set_xlabel("% Alta Calidad (≥90)"); ax.set_title("% Alta Calidad por país", fontsize=10, fontweight="bold")
-        ax.grid(alpha=0.3, axis="x"); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        qa = (df_raw[df_raw["country"].isin(top15c)]
+              .groupby("country")["quality_binary"].mean().sort_values().reset_index())
+        qa.columns = ["country","pct"]
+        fig = go.Figure(go.Bar(
+            x=qa["pct"]*100, y=qa["country"], orientation="h",
+            marker_color=NAVY, opacity=0.88, marker_line_width=0,
+            text=qa["pct"].apply(lambda v: f"{v*100:.1f}%"),
+            textposition="outside", textfont=dict(size=10, color="#444"), cliponaxis=False,
+        ))
+        fig.update_layout(title="% Alta Calidad por país",
+                          xaxis_title="% Alta Calidad (≥90)", showlegend=False)
+        _theme(fig, height=440, rmargin=70); st.plotly_chart(fig, use_container_width=True)
     with col2:
-        vs = df_fe[df_fe["country"].isin(top15c)].groupby("country")["value_score"].median().sort_values()
-        fig, ax = plt.subplots(figsize=(6, 4.5))
-        ax.barh(vs.index, vs.values, color="#2e7d32", alpha=0.85)
-        ax.set_xlabel("Value score mediano (pts / log(precio))")
-        ax.set_title("Relación calidad-precio por país", fontsize=10, fontweight="bold")
-        ax.grid(alpha=0.3, axis="x"); fig_style(fig, ax); plt.tight_layout(); st.pyplot(fig)
+        vs = (df_fe[df_fe["country"].isin(top15c)]
+              .groupby("country")["value_score"].median().sort_values().reset_index())
+        vs.columns = ["country","vs"]
+        fig = go.Figure(go.Bar(
+            x=vs["vs"], y=vs["country"], orientation="h",
+            marker_color="#2e7d32", opacity=0.88, marker_line_width=0,
+            text=vs["vs"].apply(lambda v: f"{v:.1f}"),
+            textposition="outside", textfont=dict(size=10, color="#444"), cliponaxis=False,
+        ))
+        fig.update_layout(title="Relación calidad-precio por país",
+                          xaxis_title="Value score mediano", showlegend=False)
+        _theme(fig, height=440, rmargin=70); st.plotly_chart(fig, use_container_width=True)
